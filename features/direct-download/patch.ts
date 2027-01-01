@@ -34,6 +34,34 @@ async function install(root: string, relative: string, changedFiles: string[]): 
   if (await writeUtf8IfChanged(target, source)) changedFiles.push(path.relative(root, target));
 }
 
+/**
+ * 给旧版补丁生成的解析块补上超时看门狗与迟到回调保护：
+ * 已打过补丁的上游源码再次执行 patch 时也能获得「解析超时回退中转」的行为。
+ */
+function migrateResolveWatchdog(body: string): string {
+  if (body.includes("crossgramDirectResolveTimeout")) return body;
+  let migrated = body.replace(
+    /^([ \t]*)crossgramDirectResolving = true;\r?\n/m,
+    `$1crossgramDirectResolving = true;
+$1final int resolveSerial = ++crossgramDirectResolveSerial;
+$1crossgramDirectResolveConnectionType = useConnectionType;
+`,
+  );
+  migrated = migrated.replace(
+    /^([ \t]*)CrossgramDirectDownload\.resolve\(currentAccount, datacenterId, location, \(resolved, error\) -> \{\r?\n/m,
+    `$1Utilities.stageQueue.postRunnable(crossgramDirectResolveTimeout, CrossgramDirectDownload.RESOLVE_TIMEOUT_MS);
+$&`,
+  );
+  migrated = migrated.replace(
+    /^([ \t]*)CrossgramDirectDownload\.resolve\(currentAccount, datacenterId, location, \(resolved, error\) -> \{\r?\n([ \t]*)(crossgramDirectResolving = false;)/m,
+    `$1CrossgramDirectDownload.resolve(currentAccount, datacenterId, location, (resolved, error) -> {
+$2if (resolveSerial != crossgramDirectResolveSerial || !crossgramDirectResolving) return;
+$2Utilities.stageQueue.cancelRunnable(crossgramDirectResolveTimeout);
+$2$3`,
+  );
+  return migrated;
+}
+
 export function patchFileLoadOperation(initial: string): string {
   let source = addJavaImport(
     initial,
@@ -86,6 +114,25 @@ export function patchFileLoadOperation(initial: string): string {
     operationFile,
     "add per-download direct transport state",
   );
+  source = replaceRegexOnce(
+    source,
+    /(^[ \t]*private boolean crossgramDirectResolving;[ \t]*$)/m,
+    `$1
+    private int crossgramDirectResolveSerial;
+    private int crossgramDirectResolveConnectionType;
+    private final Runnable crossgramDirectResolveTimeout = () -> {
+        if (!crossgramDirectResolving) return;
+        crossgramDirectResolving = false;
+        crossgramDirectResolveSerial++;
+        crossgramDirectDisabled = true;
+        crossgramDownloadTransport = CrossgramDirectDownload.TRANSPORT_RELAY;
+        CrossgramDirectDownload.report(fileName, crossgramDownloadTransport, "resolve_timeout");
+        startDownloadRequest(crossgramDirectResolveConnectionType);
+    };`,
+    "crossgramDirectResolveTimeout",
+    operationFile,
+    "fall back to relay when the direct URL resolution never answers",
+  );
   source = editDeclarationBody(
     source,
     /protected\s+void\s+startDownloadRequest\s*\(/,
@@ -100,8 +147,13 @@ export function patchFileLoadOperation(initial: string): string {
                 && (crossgramDirectUrl == null || crossgramDirectUrlExpiresAt <= System.currentTimeMillis())) {
             if (!crossgramDirectResolving) {
                 crossgramDirectResolving = true;
+                final int resolveSerial = ++crossgramDirectResolveSerial;
+                crossgramDirectResolveConnectionType = useConnectionType;
                 CrossgramDirectDownload.begin(fileName);
+                Utilities.stageQueue.postRunnable(crossgramDirectResolveTimeout, CrossgramDirectDownload.RESOLVE_TIMEOUT_MS);
                 CrossgramDirectDownload.resolve(currentAccount, datacenterId, location, (resolved, error) -> {
+                    if (resolveSerial != crossgramDirectResolveSerial || !crossgramDirectResolving) return;
+                    Utilities.stageQueue.cancelRunnable(crossgramDirectResolveTimeout);
                     crossgramDirectResolving = false;
                     if (resolved != null) {
                         crossgramDirectUrl = resolved.url;
@@ -130,6 +182,7 @@ $1`,
         operationFile,
         "resolve a direct URL before scheduling file chunks",
       );
+      updated = migrateResolveWatchdog(updated);
       updated = replaceRegexOnce(
         updated,
         /\}\s+else\s+\{\s*TLRPC\.TL_upload_getFile req = new TLRPC\.TL_upload_getFile\(\);([\s\S]*?)request = req;\s*\}/,
@@ -191,13 +244,24 @@ $1`,
     /private\s+void\s+cleanup\s*\(/,
     operationFile,
     "FileLoadOperation.cleanup",
-    (body) => body.includes("CrossgramDirectDownload.close(crossgramDirectTransfer);")
-      ? body
-      : `
+    (body) => {
+      let updated = body.includes("CrossgramDirectDownload.close(crossgramDirectTransfer);")
+        ? body
+        : `
         if (crossgramDirectTransfer != null) {
             CrossgramDirectDownload.close(crossgramDirectTransfer);
             crossgramDirectTransfer = null;
-        }${body}`,
+        }${body}`;
+      if (!updated.includes("crossgramDirectResolveTimeout")) {
+        updated = `
+        Utilities.stageQueue.cancelRunnable(crossgramDirectResolveTimeout);
+        if (crossgramDirectResolving) {
+            crossgramDirectResolving = false;
+            crossgramDirectResolveSerial++;
+        }${updated}`;
+      }
+      return updated;
+    },
   );
   // 兼容旧版补丁中未传入 totalBytesCount 的调用，确保直连传输能校验文件总长度。
   source = source.replace(

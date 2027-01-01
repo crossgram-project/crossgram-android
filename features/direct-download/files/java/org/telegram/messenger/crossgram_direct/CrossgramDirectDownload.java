@@ -17,6 +17,13 @@ public final class CrossgramDirectDownload {
     public static final String TRANSPORT_DIRECT = "direct";
     public static final String TRANSPORT_RELAY = "relay";
     public static final String TRANSPORT_RESOLVING = "resolving";
+    /**
+     * 直连地址解析（crossgram.getFileUrl）的最长等待时间。
+     *
+     * Android 的通用 RPC 没有超时，服务端上游卡住、连接在途断开或回复丢失时回调永远不会来；
+     * 调用方在这之后放弃直连并按中转继续下载，避免消息气泡永远停在「连接中」。
+     */
+    public static final long RESOLVE_TIMEOUT_MS = 15_000;
 
     private static final int GET_FILE_URL_CONSTRUCTOR = 0x7520f6ea;
     private static final AtomicInteger NEXT_HTTP_TOKEN = new AtomicInteger(-1);
@@ -192,21 +199,23 @@ public final class CrossgramDirectDownload {
     }
 
     public static void cancelRequest(int account, int token, boolean notifyServer, Runnable callback) {
-        Transfer transfer = HTTP_REQUESTS.remove(token);
-        if (transfer == null) {
-            ConnectionsManager.getInstance(account).cancelRequest(token, notifyServer, callback);
+        // 直连读请求使用负数 token，永远不要转给 ConnectionsManager：它不认识这些 token，
+        // 回调也就永远不会送到（取消流程会一直等在这里）。
+        if (token < 0) {
+            Transfer transfer = HTTP_REQUESTS.remove(token);
+            if (transfer != null) transfer.http.cancel(token);
+            if (callback != null) Utilities.stageQueue.postRunnable(callback);
             return;
         }
-        transfer.http.cancel(token);
-        if (callback != null) Utilities.stageQueue.postRunnable(callback);
+        ConnectionsManager.getInstance(account).cancelRequest(token, notifyServer, callback);
     }
 
     public static void failNotRunningRequest(int account, int token) {
-        if (token < 0) {
-            cancelRequest(account, token, true);
-        } else {
-            ConnectionsManager.getInstance(account).failNotRunningRequest(token);
-        }
+        // 负 token 是已在途的直连 HTTP 读请求。上游 failNotRunningRequest 只失败还没发出的 RPC，
+        // 已发出的请求照常完成；这里同样不能丢掉在途读，否则该分块（requestInfo）永远留在列表里，
+        // 文件出现永远等不到的洞并占死下载队列槽位。
+        if (token < 0) return;
+        ConnectionsManager.getInstance(account).failNotRunningRequest(token);
     }
 
     public static void report(String fileName, String transport, String reason) {
