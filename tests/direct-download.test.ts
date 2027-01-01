@@ -146,6 +146,86 @@ describe("Android direct-download patch", () => {
     expect(patchFileLoadOperation(patched)).toBe(patched);
   });
 
+  it("falls back to relay when a direct URL resolution never answers", () => {
+    const patched = patchFileLoadOperation(fixture);
+    expect(patched).toContain("private final Runnable crossgramDirectResolveTimeout = () -> {");
+    expect(patched).toContain('CrossgramDirectDownload.report(fileName, crossgramDownloadTransport, "resolve_timeout");');
+    expect(patched).toContain("startDownloadRequest(crossgramDirectResolveConnectionType);");
+    // 看门狗必须在发起解析前挂上，回调里先验序列号再撤掉看门狗
+    const posted = patched.indexOf(
+      "Utilities.stageQueue.postRunnable(crossgramDirectResolveTimeout, CrossgramDirectDownload.RESOLVE_TIMEOUT_MS);",
+    );
+    const resolved = patched.indexOf(
+      "CrossgramDirectDownload.resolve(currentAccount, datacenterId, location, (resolved, error) -> {",
+    );
+    expect(posted).toBeGreaterThan(0);
+    expect(posted).toBeLessThan(resolved);
+    const guard = patched.indexOf(
+      "if (resolveSerial != crossgramDirectResolveSerial || !crossgramDirectResolving) return;",
+    );
+    const cancelled = patched.indexOf(
+      "Utilities.stageQueue.cancelRunnable(crossgramDirectResolveTimeout);\n                    crossgramDirectResolving = false;",
+    );
+    expect(guard).toBeGreaterThan(resolved);
+    expect(cancelled).toBeGreaterThan(guard);
+    // cleanup 撤掉看门狗并作废在途回调，迟到结果不再打开传输
+    expect(patched).toContain(`    private void cleanup() {
+        Utilities.stageQueue.cancelRunnable(crossgramDirectResolveTimeout);
+        if (crossgramDirectResolving) {
+            crossgramDirectResolving = false;
+            crossgramDirectResolveSerial++;
+        }`);
+  });
+
+  it("upgrades a source patched before the resolve watchdog existed", () => {
+    const current = patchFileLoadOperation(fixture);
+    const legacy = current
+      .replace(
+        /    private int crossgramDirectResolveSerial;\n    private int crossgramDirectResolveConnectionType;\n    private final Runnable crossgramDirectResolveTimeout = \(\) -> \{[\s\S]*?\n    \};\n/,
+        "",
+      )
+      .replace(
+        "                final int resolveSerial = ++crossgramDirectResolveSerial;\n                crossgramDirectResolveConnectionType = useConnectionType;\n",
+        "",
+      )
+      .replace(
+        "                Utilities.stageQueue.postRunnable(crossgramDirectResolveTimeout, CrossgramDirectDownload.RESOLVE_TIMEOUT_MS);\n",
+        "",
+      )
+      .replace(
+        "                    if (resolveSerial != crossgramDirectResolveSerial || !crossgramDirectResolving) return;\n                    Utilities.stageQueue.cancelRunnable(crossgramDirectResolveTimeout);\n",
+        "",
+      )
+      .replace(
+        /        Utilities\.stageQueue\.cancelRunnable\(crossgramDirectResolveTimeout\);\n        if \(crossgramDirectResolving\) \{\n            crossgramDirectResolving = false;\n            crossgramDirectResolveSerial\+\+;\n        \}\n/,
+        "",
+      );
+    expect(legacy).not.toContain("crossgramDirectResolveTimeout");
+    const migrated = patchFileLoadOperation(legacy);
+    expect(migrated).toContain("private final Runnable crossgramDirectResolveTimeout = () -> {");
+    expect(migrated).toContain(
+      "Utilities.stageQueue.postRunnable(crossgramDirectResolveTimeout, CrossgramDirectDownload.RESOLVE_TIMEOUT_MS);",
+    );
+    expect(migrated).toContain("if (resolveSerial != crossgramDirectResolveSerial || !crossgramDirectResolving) return;");
+    expect(migrated).toBe(current);
+  });
+
+  it("keeps direct read tokens out of ConnectionsManager and never drops an in-flight read", async () => {
+    const runtime = await readFile(path.resolve(
+      "features/direct-download/files/java/org/telegram/messenger/crossgram_direct/CrossgramDirectDownload.java",
+    ), "utf8");
+    expect(runtime).toContain("RESOLVE_TIMEOUT_MS = 15_000");
+    expect(runtime).toContain(`        if (token < 0) {
+            Transfer transfer = HTTP_REQUESTS.remove(token);
+            if (transfer != null) transfer.http.cancel(token);
+            if (callback != null) Utilities.stageQueue.postRunnable(callback);
+            return;
+        }
+        ConnectionsManager.getInstance(account).cancelRequest(token, notifyServer, callback);`);
+    expect(runtime).toContain(`        if (token < 0) return;
+        ConnectionsManager.getInstance(account).failNotRunningRequest(token);`);
+  });
+
   it("ends an upper-bound-sized bridge preview at its short part and keeps the finished file", () => {
     const patched = patchFileLoadOperation(fixture);
     // The short-part check runs after upstream decides and before the part is
