@@ -49,7 +49,11 @@ public class FileUploadOperation {
     }
 
     protected void onNetworkChanged(final boolean slow) {}
-    private void startUploadRequest() {}
+    private void startUploadRequest() {
+        if (stream == null) {
+            currentFileId = Utilities.random.nextLong();
+        }
+    }
     private void cleanup() {}
 }
 `;
@@ -79,6 +83,23 @@ describe("Android hash-first upload patch", () => {
     expect(patched).toContain("startCrossgramUploadRequests();");
     expect(patched).toContain("delegate.didFinishUploadingFile(this, result, null, null, null);");
     expect(patchFileUploadOperation(patched)).toBe(patched);
+  });
+
+  it("keeps the preflight file id for the fallback part upload so the prepared stream receives the parts", () => {
+    const patched = patchFileUploadOperation(uploadFixture);
+    expect(patched).toContain("private long crossgramFastUploadFileId;");
+    expect(patched).toContain(
+      "crossgramFastUploadFileId = Utilities.random.nextLong();",
+    );
+    expect(patched).toContain(
+      "CrossgramFastUpload.prepare(currentAccount, uploadingFilePath, crossgramFastUploadFileId, currentType,",
+    );
+    expect(patched).toContain("currentFileId = crossgramFastUploadFileId != 0");
+    expect(patched).toContain(": Utilities.random.nextLong();");
+    expect(patched).toContain("crossgramDiscardStoredUpload();");
+    expect(patched).toContain("String key = Utilities.MD5(uploadingFilePath);");
+    // The uploaded parts have to keep the file id the preflight prepared.
+    expect(patched).not.toMatch(/currentFileId = Utilities\.random\.nextLong\(\);/);
   });
 
   it("binds the delayed upload path to its destination conversation", () => {

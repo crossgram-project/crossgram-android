@@ -36,7 +36,8 @@ export function patchFileUploadOperation(initial: string): string {
   source = replaceRegexOnce(source,
     /(^[ \t]*protected\s+long\s+lastProgressUpdateTime;[ \t]*$)/m,
     `$1
-    private boolean crossgramFastUploadChecked;`,
+    private boolean crossgramFastUploadChecked;
+    private long crossgramFastUploadFileId;`,
     "crossgramFastUploadChecked", uploadFile, "add hash-first upload state");
   source = editDeclarationBody(source, /public\s+void\s+start\s*\(/, uploadFile,
     "FileUploadOperation.start", (body) => body.replace(
@@ -49,8 +50,8 @@ export function patchFileUploadOperation(initial: string): string {
             }`,
       `            if (!isEncrypted && estimatedSize == 0 && !crossgramFastUploadChecked) {
                 crossgramFastUploadChecked = true;
-                long crossgramFileId = Utilities.random.nextLong();
-                if (CrossgramFastUpload.prepare(currentAccount, uploadingFilePath, crossgramFileId, currentType,
+                crossgramFastUploadFileId = Utilities.random.nextLong();
+                if (CrossgramFastUpload.prepare(currentAccount, uploadingFilePath, crossgramFastUploadFileId, currentType,
                         result -> {
                     if (state != 1) {
                         FileLog.e("crossgram fast-upload callback dropped, state=" + state
@@ -60,14 +61,25 @@ export function patchFileUploadOperation(initial: string): string {
                     if (result != null) {
                         finishCrossgramFastUpload(result);
                     } else {
+                        crossgramDiscardStoredUpload();
                         startCrossgramUploadRequests();
                     }
                 })) {
                     return;
                 }
+                crossgramFastUploadFileId = 0;
             }
             startCrossgramUploadRequests();`,
     ));
+  // 预检未命中时服务端已按探针的 fileId 建立流式上传（边收分片边传 QQ Highway）。
+  // 分片上传必须沿用同一个 fileId，否则服务端只能把分片落盘，整个文件要在 sendMedia 里再传一遍 QQ。
+  source = replaceRegexOnce(source,
+    /^([ \t]*)currentFileId = Utilities\.random\.nextLong\(\);[ \t]*$/m,
+    `$1currentFileId = crossgramFastUploadFileId != 0
+$1        ? crossgramFastUploadFileId
+$1        : Utilities.random.nextLong();
+$1crossgramFastUploadFileId = 0;`,
+    "crossgramFastUploadFileId != 0", uploadFile, "reuse the prepared upload file id");
   source = replaceRegexOnce(source,
     /(?=^[ \t]*protected\s+void\s+onNetworkChanged\s*\()/m,
     `    private void startCrossgramUploadRequests() {
@@ -80,8 +92,20 @@ export function patchFileUploadOperation(initial: string): string {
         }
     }
 
+    private void crossgramDiscardStoredUpload() {
+        if (preferences == null) return;
+        String key = Utilities.MD5(uploadingFilePath);
+        preferences.edit()
+                .remove(key + "_time")
+                .remove(key + "_size")
+                .remove(key + "_uploaded")
+                .remove(key + "_id")
+                .commit();
+    }
+
     private void finishCrossgramFastUpload(CrossgramFastUpload.Result fast) {
         currentFileId = fast.fileId;
+        crossgramFastUploadFileId = 0;
         totalFileSize = fast.size;
         totalPartsCount = 1;
         uploadedBytesCount = fast.size;
